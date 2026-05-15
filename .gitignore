@@ -1,0 +1,30 @@
+# Output files from verify_bib.py
+verify_cache.json
+verify_results.json
+verify_report.txt
+corrected.bib
+corrections.txt
+
+# Local bibliography files (user data)
+main.bib
+*.bib
+!example.bib
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
