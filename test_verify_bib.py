@@ -9,6 +9,7 @@ from verify_bib import (
     normalize_text,
     title_similarity,
     extract_last_names,
+    extract_authors_full,
     author_overlap,
     score_crossref_match,
     score_semantic_match,
@@ -85,6 +86,48 @@ class TestAuthorOverlap(unittest.TestCase):
         source = ["Alice Johnson"]
         self.assertAlmostEqual(author_overlap(bib, source), 0.0)
 
+    def test_first_initial_must_match(self):
+        """Same last name but different first initial should NOT match."""
+        bib = "Sun, WaiChing"
+        source = ["Jane Sun"]  # 'J' vs 'W'
+        self.assertAlmostEqual(author_overlap(bib, source), 0.0)
+
+    def test_first_initial_match_initials_only(self):
+        """Initials with periods should still match full first names."""
+        bib = "Raissi, M."
+        source = ["Maziar Raissi"]
+        self.assertAlmostEqual(author_overlap(bib, source), 1.0)
+
+    def test_missing_first_name_falls_back(self):
+        """When source has only family name, fall back to last-name match."""
+        bib = "Sun, WaiChing"
+        source = ["Sun"]  # no first initial available
+        self.assertAlmostEqual(author_overlap(bib, source), 1.0)
+
+    def test_hallucinated_first_name_detected(self):
+        """LLM hallucination: real last names with wrong first names."""
+        bib = "Bahmani, Behzad and Sun, WaiChing"
+        source = ["Alice Bahmani", "John Sun"]  # wrong first names
+        self.assertAlmostEqual(author_overlap(bib, source), 0.0)
+
+
+class TestExtractAuthorsFull(unittest.TestCase):
+    def test_last_comma_first(self):
+        result = extract_authors_full("Raissi, Maziar and Perdikaris, P.")
+        self.assertEqual(result, [("raissi", "m"), ("perdikaris", "p")])
+
+    def test_first_last(self):
+        result = extract_authors_full("Maziar Raissi and Paris Perdikaris")
+        self.assertEqual(result, [("raissi", "m"), ("perdikaris", "p")])
+
+    def test_compound_first_name(self):
+        result = extract_authors_full("Sun, WaiChing")
+        self.assertEqual(result, [("sun", "w")])
+
+    def test_ignores_others(self):
+        result = extract_authors_full("Paszke, Adam and others")
+        self.assertEqual(result, [("paszke", "a")])
+
 
 class TestCrossRefScoring(unittest.TestCase):
     """Test score_crossref_match with a synthetic CrossRef item."""
@@ -98,10 +141,17 @@ class TestCrossRefScoring(unittest.TestCase):
 
     def _make_cr_item(self, title="Test Paper", year=2020,
                        authors=None, journal="Test Journal"):
+        # authors may be ["Family"] or [("Family", "Given")]
+        author_list = []
+        for a in (authors or [("Doe", "John")]):
+            if isinstance(a, tuple):
+                author_list.append({"family": a[0], "given": a[1]})
+            else:
+                author_list.append({"family": a})
         return {
             "title": [title],
             "published-print": {"date-parts": [[year]]},
-            "author": [{"family": a} for a in (authors or ["Doe"])],
+            "author": author_list,
             "container-title": [journal],
             "DOI": "10.1234/test",
         }
@@ -129,12 +179,20 @@ class TestCrossRefScoring(unittest.TestCase):
 
     def test_wrong_authors(self):
         entry = self._make_entry(author="Smith, Alice and Brown, Bob")
-        cr = self._make_cr_item(authors=["Zhang", "Wei"])
+        cr = self._make_cr_item(authors=[("Zhang", "Yi"), ("Wei", "Jun")])
         result = score_crossref_match(entry, cr)
         perfect = score_crossref_match(
             self._make_entry(author="Smith, Alice"),
-            self._make_cr_item(authors=["Smith"]))
+            self._make_cr_item(authors=[("Smith", "Alice")]))
         self.assertLess(result["score"], perfect["score"])
+
+    def test_wrong_first_name_lowers_score(self):
+        """Right last name but wrong first name should lower the score."""
+        entry = self._make_entry(author="Sun, WaiChing")
+        right = self._make_cr_item(authors=[("Sun", "WaiChing")])
+        wrong = self._make_cr_item(authors=[("Sun", "Jane")])
+        self.assertGreater(score_crossref_match(entry, right)["score"],
+                           score_crossref_match(entry, wrong)["score"])
 
 
 class TestSemanticScholarScoring(unittest.TestCase):

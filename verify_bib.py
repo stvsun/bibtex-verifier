@@ -100,42 +100,95 @@ def title_similarity(a: str, b: str) -> float:
 
 
 def extract_last_names(author_str: str) -> list[str]:
-    """Extract last names from BibTeX author string ('Last, First and ...')."""
+    """Extract last names from BibTeX author string ('Last, First and ...').
+
+    Kept for backward compatibility. New code should use extract_authors_full.
+    """
+    return [last for last, _ in extract_authors_full(author_str)]
+
+
+def extract_authors_full(author_str: str) -> list[tuple[str, str]]:
+    """Extract (last_name, first_initial) tuples from an author string.
+
+    Handles both 'Last, First' and 'First Last' formats.
+    Returns lowercase last name and lowercase first initial (empty if missing).
+    Strips LaTeX braces/backslashes and ignores extra particles like 'others'.
+    """
     author_str = re.sub(r'[{}\\]', '', author_str)
     authors = re.split(r'\s+and\s+', author_str)
-    last_names = []
+    result = []
     for a in authors:
         a = a.strip()
-        if not a:
+        if not a or a.lower() == "others":
             continue
         if ',' in a:
-            last_names.append(a.split(',')[0].strip().lower())
+            parts = a.split(',', 1)
+            last = parts[0].strip().lower()
+            first_part = parts[1].strip() if len(parts) > 1 else ""
+            # Take first alphabetic character as initial
+            first_initial = ""
+            for ch in first_part:
+                if ch.isalpha():
+                    first_initial = ch.lower()
+                    break
         else:
-            parts = a.split()
-            if parts:
-                last_names.append(parts[-1].strip().lower())
-    return last_names
+            tokens = a.split()
+            if not tokens:
+                continue
+            last = tokens[-1].strip().lower()
+            first_initial = ""
+            if len(tokens) > 1:
+                for ch in tokens[0]:
+                    if ch.isalpha():
+                        first_initial = ch.lower()
+                        break
+        if last:
+            result.append((last, first_initial))
+    return result
+
+
+def _author_match(bib_a: tuple[str, str], src_a: tuple[str, str]) -> bool:
+    """Two authors match if last names match AND first initials are compatible.
+
+    First initials are compatible when:
+      - they are equal, OR
+      - at least one side has no first initial information (fall back to last-only).
+    """
+    bl, bi = bib_a
+    sl, si = src_a
+    if bl != sl:
+        return False
+    if not bi or not si:
+        return True
+    return bi == si
 
 
 def author_overlap(bib_authors: str, source_authors: list[str]) -> float:
-    """Fraction of bib author last names found in source author list."""
-    bib_last = set(extract_last_names(bib_authors))
-    if not bib_last:
+    """Fraction of bib authors matched in source by (last name + first initial).
+
+    Stricter than last-name-only matching: catches hallucinations where an LLM
+    pairs a real last name with a fabricated first name (e.g. "Sun, J." vs the
+    real "Sun, WaiChing" no longer match).
+    """
+    bib_parsed = extract_authors_full(bib_authors)
+    if not bib_parsed:
         return 0.0
-    source_last = set()
+    source_parsed: list[tuple[str, str]] = []
     for name in source_authors:
-        name_clean = name.lower().strip()
-        # Handle "First Last" and "Last, First"
-        if ',' in name_clean:
-            source_last.add(name_clean.split(',')[0].strip())
-        else:
-            parts = name_clean.split()
-            if parts:
-                source_last.add(parts[-1].strip())
-    if not source_last:
+        source_parsed.extend(extract_authors_full(name))
+    if not source_parsed:
         return 0.0
-    matches = bib_last & source_last
-    return len(matches) / len(bib_last)
+    matched_src = set()
+    matches = 0
+    for ba in bib_parsed:
+        for idx, sa in enumerate(source_parsed):
+            if idx in matched_src:
+                continue
+            if _author_match(ba, sa):
+                matches += 1
+                matched_src.add(idx)
+                break
+    return matches / len(bib_parsed)
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +271,17 @@ def score_crossref_match(entry: dict, cr_item: dict) -> dict:
     result["details"]["source_year"] = cr_year
     result["details"]["year_match"] = year_match
 
-    # --- Author overlap ---
-    cr_authors = [
-        a.get("family", "") or (a.get("name", ""))
-        for a in cr_item.get("author", [])
-    ]
+    # --- Author overlap (last name + first initial) ---
+    cr_authors = []
+    for a in cr_item.get("author", []):
+        family = a.get("family", "")
+        given = a.get("given", "")
+        if family and given:
+            cr_authors.append(f"{given} {family}")
+        elif family:
+            cr_authors.append(family)
+        elif a.get("name"):
+            cr_authors.append(a["name"])
     bib_authors = entry.get("author", "")
     aov = author_overlap(bib_authors, cr_authors)
     result["details"]["author_overlap"] = round(aov, 3)
